@@ -1,7 +1,8 @@
-use chroma_error::source_chain_contains;
+use chroma_error::{source_chain_contains, ChromaError};
 use chroma_log::grpc_log::GrpcPullLogsError;
 use chroma_system::System;
 use chroma_types::{AttachedFunction, AttachedFunctionUuid, CollectionUuid, DatabaseName};
+use std::error::Error;
 use uuid::Uuid;
 
 use crate::execution::operators::{
@@ -10,7 +11,7 @@ use crate::execution::operators::{
 
 use super::{
     compact::{CollectionCompactInfo, CompactionContext, CompactionError, CompactionResponse},
-    log_fetch_orchestrator::{LogFetchOrchestratorError, LogFetchOrchestratorResponse},
+    log_fetch_orchestrator::LogFetchOrchestratorResponse,
 };
 
 #[derive(Debug, Clone)]
@@ -164,17 +165,22 @@ impl FunctionExecutionContext {
     }
 
     fn should_backfill_on_fetch_error(error: &CompactionError) -> bool {
-        match error {
-            CompactionError::DataFetchError(LogFetchOrchestratorError::FetchLog(
-                FetchLogError::PullLog(err),
-            )) => source_chain_contains(err.as_ref(), |source| {
-                source
-                    .downcast_ref::<GrpcPullLogsError>()
-                    .map(|pull_err| matches!(pull_err, GrpcPullLogsError::Purged))
-                    .unwrap_or(false)
-            }),
-            _ => false,
-        }
+        source_chain_contains(error, |source| {
+            let Some(FetchLogError::PullLog(pull_error)) = source.downcast_ref::<FetchLogError>()
+            else {
+                return false;
+            };
+
+            let pull_error = pull_error.as_ref() as &(dyn Error + 'static);
+            let Some(pull_error) = pull_error.downcast_ref::<Box<dyn ChromaError>>() else {
+                return false;
+            };
+
+            matches!(
+                (pull_error.as_ref() as &(dyn Error + 'static)).downcast_ref::<GrpcPullLogsError>(),
+                Some(GrpcPullLogsError::Purged)
+            )
+        })
     }
 
     async fn resolve_shared_input_database_name(
@@ -295,13 +301,15 @@ mod tests {
             compact::CompactionError, log_fetch_orchestrator::LogFetchOrchestratorError,
         },
     };
+    use chroma_error::ChromaError;
     use chroma_log::grpc_log::GrpcPullLogsError;
     use tonic::Status;
 
     #[test]
     fn purged_pull_logs_error_triggers_backfill() {
+        let pull_error: Box<dyn ChromaError> = Box::new(GrpcPullLogsError::Purged);
         let err = CompactionError::DataFetchError(LogFetchOrchestratorError::FetchLog(
-            FetchLogError::PullLog(Box::new(GrpcPullLogsError::Purged)),
+            FetchLogError::PullLog(Box::new(pull_error)),
         ));
 
         assert!(FunctionExecutionContext::should_backfill_on_fetch_error(
